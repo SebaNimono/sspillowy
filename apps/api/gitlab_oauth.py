@@ -5,7 +5,7 @@ import httpx
 from fastapi import APIRouter
 from fastapi.responses import RedirectResponse
 
-from oauth_common import consume_state, frontend_redirect, issue_state, save_session, state_remember
+from oauth_common import consume_state, frontend_redirect, issue_state, save_session, state_mobile, state_remember
 
 GITLAB_BASE_URL = os.getenv("GITLAB_BASE_URL", "https://gitlab.com").rstrip("/")
 GITLAB_CLIENT_ID = os.getenv("GITLAB_CLIENT_ID", "").strip()
@@ -19,9 +19,9 @@ router = APIRouter(prefix="/api/v1/auth", tags=["Auth"])
 
 
 @router.get("/gitlab")
-async def gitlab_login(remember: bool = False):
+async def gitlab_login(remember: bool = False, mobile: bool = False):
     if not (GITLAB_CLIENT_ID and GITLAB_CLIENT_SECRET):
-        return frontend_redirect("oauth_error=gitlab_not_configured")
+        return frontend_redirect("oauth_error=gitlab_not_configured", mobile=mobile)
 
     params = urlencode(
         {
@@ -29,7 +29,7 @@ async def gitlab_login(remember: bool = False):
             "redirect_uri": GITLAB_REDIRECT_URI,
             "response_type": "code",
             "scope": "read_user",
-            "state": issue_state(remember),
+            "state": issue_state(remember, mobile=mobile),
         }
     )
     return RedirectResponse(f"{GITLAB_BASE_URL}/oauth/authorize?{params}", status_code=302)
@@ -37,11 +37,13 @@ async def gitlab_login(remember: bool = False):
 
 @router.get("/gitlab/callback")
 async def gitlab_callback(code: str | None = None, state: str | None = None, error: str | None = None):
-    if error:
-        return frontend_redirect(f"oauth_error={error}")
     state_data = consume_state(state)
+    is_mobile = state_mobile(state_data)
+
+    if error:
+        return frontend_redirect(f"oauth_error={error}", mobile=is_mobile)
     if not code or not state_data:
-        return frontend_redirect("oauth_error=invalid_state")
+        return frontend_redirect("oauth_error=invalid_state", mobile=is_mobile)
 
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
@@ -59,7 +61,7 @@ async def gitlab_callback(code: str | None = None, state: str | None = None, err
             token_res.raise_for_status()
             access_token = token_res.json().get("access_token")
             if not access_token:
-                return frontend_redirect("oauth_error=no_access_token")
+                return frontend_redirect("oauth_error=no_access_token", mobile=is_mobile)
 
             user_res = await client.get(
                 f"{GITLAB_BASE_URL}/api/v4/user",
@@ -68,7 +70,7 @@ async def gitlab_callback(code: str | None = None, state: str | None = None, err
             user_res.raise_for_status()
             profile = user_res.json()
     except httpx.HTTPError:
-        return frontend_redirect("oauth_error=gitlab_http")
+        return frontend_redirect("oauth_error=gitlab_http", mobile=is_mobile)
 
     username = profile.get("username") or "user"
     email = profile.get("email") or f"{username}@users.noreply.gitlab.com"
@@ -80,4 +82,4 @@ async def gitlab_callback(code: str | None = None, state: str | None = None, err
         provider="gitlab",
         provider_subject=str(profile.get("id") or username),
     )
-    return frontend_redirect(f"sspillowy_session={session_id}")
+    return frontend_redirect(f"sspillowy_session={session_id}", mobile=is_mobile)

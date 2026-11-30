@@ -29,25 +29,30 @@ SESSION_REMEMBER_DAYS = float(os.getenv("SESSION_REMEMBER_DAYS", "30"))
 def session_ttl(remember: bool) -> timedelta:
     return timedelta(days=SESSION_REMEMBER_DAYS) if remember else timedelta(hours=SESSION_TTL_HOURS)
 
+
 router = APIRouter(prefix="/api/v1/auth", tags=["Auth"])
 
 
-def frontend_redirect(query: str) -> RedirectResponse:
+def frontend_redirect(query: str, *, mobile: bool = False) -> RedirectResponse:
+    if mobile:
+        return RedirectResponse(f"sspillowy://auth/callback?{query}", status_code=302)
     return RedirectResponse(f"{FRONTEND_URL}/?{query}", status_code=302)
 
 
-def redirect_oauth_error(code: str, detail: str = "") -> RedirectResponse:
+def redirect_oauth_error(code: str, detail: str = "", *, mobile: bool = False) -> RedirectResponse:
     q = f"oauth_error={quote(code, safe='')}"
     if detail:
         q += f"&oauth_detail={quote(detail[:180], safe='')}"
-    return frontend_redirect(q)
+    return frontend_redirect(q, mobile=mobile)
 
 
-def issue_state(remember: bool = False) -> str:
+def issue_state(remember: bool = False, mobile: bool = False) -> str:
     """State firmado (sobrevive redeploys de Railway; no depende de RAM)."""
     data = {"n": secrets.token_urlsafe(8), "t": int(datetime.now(timezone.utc).timestamp())}
     if remember:
         data["r"] = 1
+    if mobile:
+        data["m"] = 1
     payload = base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
     sig = hmac.new(SECRET_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()[:20]
     return f"{payload}.{sig}"
@@ -74,6 +79,10 @@ def consume_state(state: str | None) -> dict | None:
 
 def state_remember(state_data: dict | None) -> bool:
     return bool((state_data or {}).get("r"))
+
+
+def state_mobile(state_data: dict | None) -> bool:
+    return bool((state_data or {}).get("m"))
 
 
 def save_session(
@@ -336,8 +345,6 @@ def logout(
     return {"ok": True}
 
 
-
-
 @router.delete("/me")
 def delete_current_account(
     x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
@@ -351,7 +358,6 @@ def delete_current_account(
     target_sid = (x_session_id or "").strip()
     session = load_session(target_sid) if target_sid else None
 
-    # Permitir resolver sesión por Bearer token si no llegó X-Session-Id
     if not session and bearer:
         for sid, sdata in list(SESSIONS.items()):
             if hmac.compare_digest(str(sdata.get("token") or ""), bearer):

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:app_links/app_links.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -29,6 +30,7 @@ class ScanModel {
   final String? severity;
   final String? summary;
   final String? repo;
+  final String? repositoryId;
   final String? location;
   final String? type;
   final DateTime createdAt;
@@ -40,6 +42,7 @@ class ScanModel {
     this.severity,
     this.summary,
     this.repo,
+    this.repositoryId,
     this.location,
     this.type,
     required this.createdAt,
@@ -120,6 +123,7 @@ class ScanModel {
               json['repo_name'] ??
               json['repository_name'])
           ?.toString(),
+      repositoryId: (json['repository_id'] ?? json['repo_id'])?.toString(),
       location: resolvedLocation,
       type: (json['type'] ?? json['scan_type'] ?? json['engine'] ?? 'SAST')
           .toString()
@@ -136,6 +140,7 @@ class ScanModel {
       'summary': summary,
       'severity': severity,
       'repo': repo,
+      'repository_id': repositoryId,
       'location': location,
       'type': type,
       'created_at': createdAt.toIso8601String(),
@@ -216,11 +221,77 @@ class _SSPillowyAppState extends State<SSPillowyApp> {
   bool _isLoggedIn = false;
   bool _isLoading = true;
   bool _isOnDuty = true;
+  StreamSubscription<Uri>? _deepLinkSub;
 
   @override
   void initState() {
     super.initState();
     _checkLoginStatus();
+    _initDeepLinks();
+  }
+
+  @override
+  void dispose() {
+    _deepLinkSub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _initDeepLinks() async {
+    final appLinks = AppLinks();
+    try {
+      final initialUri = await appLinks.getInitialLink();
+      if (initialUri != null) {
+        await _processAuthCallbackUri(initialUri);
+      }
+    } catch (_) {}
+
+    _deepLinkSub = appLinks.uriLinkStream.listen((uri) {
+      _processAuthCallbackUri(uri);
+    });
+  }
+
+  Future<void> _processAuthCallbackUri(Uri uri) async {
+    if (uri.scheme != 'sspillowy') return;
+    final sessionId = uri.queryParameters['sspillowy_session'];
+    final oauthError = uri.queryParameters['oauth_error'];
+
+    if (oauthError != null && oauthError.isNotEmpty) {
+      final ctx = rootNavigatorKey.currentContext;
+      if (ctx != null && ctx.mounted) {
+        ScaffoldMessenger.of(ctx).showSnackBar(
+          SnackBar(
+            content: Text('Error de autenticación OAuth: $oauthError'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+      }
+      return;
+    }
+
+    if (sessionId != null && sessionId.isNotEmpty) {
+      final api = ApiClient();
+      await api.persistAuthToken(sessionId);
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('is_logged_in', true);
+
+      try {
+        final res = await api.get('/auth/session/$sessionId');
+        if (res.statusCode == 200 && res.data is Map) {
+          final email = (res.data['email'] ?? '').toString();
+          final name = (res.data['name'] ?? '').toString();
+          if (email.isNotEmpty) {
+            await prefs.setString('user_email', email);
+            await prefs.setString('primary_user_email', email);
+          }
+          if (name.isNotEmpty) {
+            await prefs.setString('user_name', name);
+            await prefs.setString('primary_user_name', name);
+          }
+        }
+      } catch (_) {}
+
+      await _handleLoginSuccess();
+    }
   }
 
   Future<void> _checkLoginStatus() async {
@@ -395,8 +466,7 @@ class _LoginScreenWithTermsState extends State<LoginScreenWithTerms> {
 
   Future<void> _handleOAuthLogin(String provider) async {
     setState(() => _inlineLoginError = null);
-    final url =
-        'https://api.sspillowy.com/api/v1/auth/oauth/$provider?mode=login&redirect_uri=sspillowy://auth/callback';
+    final url = 'https://api.sspillowy.com/api/v1/auth/$provider?mobile=true';
     await _openWebUrl(url);
   }
 
@@ -1054,35 +1124,22 @@ class _MainNavigationWrapperState extends State<MainNavigationWrapper> {
   Future<void> _openFindingDetailFromServer(String findingId) async {
     Map<String, dynamic>? findingData;
     try {
-      final res = await _apiClient.get('/findings/$findingId');
-      if (res.statusCode == 200 && res.data is Map) {
-        final raw = Map<String, dynamic>.from(res.data as Map);
-        findingData = raw['data'] is Map
-            ? Map<String, dynamic>.from(raw['data'] as Map)
-            : raw;
-      }
-    } catch (_) {}
-
-    if (findingData == null) {
-      try {
-        final listRes = await _apiClient.get('/findings');
-        if (listRes.statusCode == 200 && listRes.data != null) {
-          final rawList = listRes.data is List
-              ? listRes.data as List
-              : (listRes.data is Map
-                  ? ((listRes.data['data'] ??
-                          listRes.data['findings'] ??
-                          []) as List)
-                  : []);
-          for (final item in rawList) {
-            if (item is Map && (item['id'] ?? '').toString() == findingId) {
-              findingData = Map<String, dynamic>.from(item);
-              break;
-            }
+      final listRes = await _apiClient.get('/findings');
+      if (listRes.statusCode == 200 && listRes.data != null) {
+        final rawList = listRes.data is List
+            ? listRes.data as List
+            : (listRes.data is Map
+                ? ((listRes.data['data'] ?? listRes.data['findings'] ?? [])
+                    as List)
+                : []);
+        for (final item in rawList) {
+          if (item is Map && (item['id'] ?? '').toString() == findingId) {
+            findingData = Map<String, dynamic>.from(item);
+            break;
           }
         }
-      } catch (_) {}
-    }
+      }
+    } catch (_) {}
 
     if (!mounted) return;
     showDialog(
@@ -1116,11 +1173,13 @@ class _MainNavigationWrapperState extends State<MainNavigationWrapper> {
                     'Estado actual: ${(findingData['status'] ?? 'OPEN').toString().toUpperCase()}',
                     style: const TextStyle(color: Colors.white70, fontSize: 13),
                   ),
-                  if ((findingData['repo'] ?? findingData['repository']) !=
+                  if ((findingData['repo'] ??
+                          findingData['repository'] ??
+                          findingData['repository_name']) !=
                       null) ...[
                     const SizedBox(height: 6),
                     Text(
-                      'Repositorio: ${findingData['repo'] ?? findingData['repository']}',
+                      'Repositorio: ${findingData['repo'] ?? findingData['repository'] ?? findingData['repository_name']}',
                       style:
                           const TextStyle(color: Colors.white70, fontSize: 13),
                     ),
@@ -1290,7 +1349,7 @@ class _MainNavigationWrapperState extends State<MainNavigationWrapper> {
               final bypassRead = localReadIds.contains(notifKey);
               const title = 'Solicitud de Excepción (Bypass)';
               final body =
-                  '${b['rule'] ?? b['title'] ?? 'Security Gate'} en ${b['repository'] ?? b['repo'] ?? 'repositorio'}';
+                  '${b['rule'] ?? b['title'] ?? 'Security Gate'} en ${b['repository_name'] ?? b['repository'] ?? b['repo'] ?? 'repositorio'}';
               final payload = '/bypass_detail?id=$bId';
 
               if (!localNotifs.any((n) => n['id'] == notifKey)) {
@@ -1340,8 +1399,7 @@ class _MainNavigationWrapperState extends State<MainNavigationWrapper> {
         'persistent_in_app_notifs', jsonEncode(_inAppNotifications));
   }
 
-  Future<void> _addInAppNotification(
-      String title, String body, String type,
+  Future<void> _addInAppNotification(String title, String body, String type,
       {String payload = ''}) async {
     final newId = DateTime.now().millisecondsSinceEpoch.toString();
     final newNotif = {
@@ -1649,9 +1707,9 @@ class _PillowChatScreenState extends State<PillowChatScreen> {
               ? bpRes.data as List
               : (bpRes.data is Map
                   ? ((bpRes.data['bypasses'] ??
-                          bpRes.data['items'] ??
-                          bpRes.data['data'] ??
-                          []) as List)
+                      bpRes.data['items'] ??
+                      bpRes.data['data'] ??
+                      []) as List)
                   : []);
           bypassesPayload = rawBp
               .whereType()
@@ -1659,7 +1717,8 @@ class _PillowChatScreenState extends State<PillowChatScreen> {
                     'id': b['id'],
                     'rule': b['rule'] ?? b['rule_name'] ?? b['title'],
                     'status': b['status'],
-                    'repository': b['repository'] ?? b['repo'],
+                    'repository':
+                        b['repository_name'] ?? b['repository'] ?? b['repo'],
                     'reason': b['reason'] ?? b['justification'],
                     'expires_at': b['expires_at'] ?? b['pending_expires_at'],
                   })
@@ -2272,8 +2331,9 @@ class _ScanListScreenState extends State<ScanListScreen> {
         final reasonController = TextEditingController();
         int selectedHours = 24;
 
-        final bool isAlreadyProcessed =
-            scan.status == 'EXEMPTED' || scan.status == 'BLOCKED';
+        final bool isAlreadyProcessed = scan.status == 'EXEMPTED' ||
+            scan.status == 'ACCEPTED_RISK' ||
+            scan.status == 'BLOCKED';
         final severityLabel = (scan.severity ?? 'HIGH').toUpperCase();
         final Color sevColor = severityLabel == 'CRITICAL'
             ? Colors.redAccent
@@ -2315,7 +2375,6 @@ class _ScanListScreenState extends State<ScanListScreen> {
                     ],
                   ),
                   const SizedBox(height: 6),
-                  // ARRIBA: Ubicación exacta en etiqueta destacada + Chip de severidad
                   Row(
                     children: [
                       Expanded(
@@ -2369,7 +2428,6 @@ class _ScanListScreenState extends State<ScanListScreen> {
                     ],
                   ),
                   const Divider(height: 20, color: Color(0xFF30363D)),
-                  // CENTRO: Resumen y recomendación de remediación de Pillow
                   const Text('Resumen y Remediación Pillow:',
                       style: TextStyle(
                           fontWeight: FontWeight.bold,
@@ -2414,7 +2472,6 @@ class _ScanListScreenState extends State<ScanListScreen> {
                         style: TextStyle(color: Colors.amber, fontSize: 12),
                       ),
                     ),
-                  // ABAJO: Botones de acción (Excepción, Bloquear)
                   if (isAlreadyProcessed)
                     Container(
                       width: double.infinity,
@@ -2424,7 +2481,7 @@ class _ScanListScreenState extends State<ScanListScreen> {
                         borderRadius: BorderRadius.circular(8),
                       ),
                       child: Text(
-                        'Estado actual: ${scan.status == "EXEMPTED" ? "Excepción Lanzada" : "Despliegue Bloqueado"}',
+                        'Estado actual: ${(scan.status == "EXEMPTED" || scan.status == "ACCEPTED_RISK") ? "Excepción Lanzada" : "Despliegue Bloqueado"}',
                         textAlign: TextAlign.center,
                         style: const TextStyle(
                             color: Colors.amber, fontWeight: FontWeight.bold),
@@ -2558,8 +2615,6 @@ class _ScanListScreenState extends State<ScanListScreen> {
                                                         bottomSheetContext);
 
                                                     try {
-                                                      await SharedPreferences
-                                                          .getInstance();
                                                       final token =
                                                           await ApiClient
                                                               .readStoredToken();
@@ -2574,24 +2629,31 @@ class _ScanListScreenState extends State<ScanListScreen> {
                                                           '/findings/${scan.id}',
                                                           data: {
                                                             'status':
-                                                                'EXEMPTED',
-                                                            'duration_hours':
-                                                                selectedHours,
-                                                            'justification':
-                                                                justificationText,
+                                                                'ACCEPTED_RISK',
+                                                            'note':
+                                                                '[$selectedHours h] $justificationText',
                                                           });
 
                                                       try {
+                                                        final bypassPayload =
+                                                            <String, dynamic>{
+                                                          'reason':
+                                                              justificationText,
+                                                          'expires_hours':
+                                                              selectedHours,
+                                                        };
+                                                        if (scan.repositoryId !=
+                                                                null &&
+                                                            scan.repositoryId!
+                                                                .isNotEmpty) {
+                                                          bypassPayload[
+                                                                  'repository_id'] =
+                                                              scan.repositoryId;
+                                                        }
                                                         await _apiClient.post(
                                                             '/security-gates/bypasses',
-                                                            data: {
-                                                              'finding_id':
-                                                                  scan.id,
-                                                              'duration_hours':
-                                                                  selectedHours,
-                                                              'justification':
-                                                                  justificationText,
-                                                            });
+                                                            data:
+                                                                bypassPayload);
                                                       } catch (_) {}
                                                     } catch (_) {}
 
@@ -2625,11 +2687,14 @@ class _ScanListScreenState extends State<ScanListScreen> {
                                                             ScanModel(
                                                           id: scan.id,
                                                           title: scan.title,
-                                                          status: 'EXEMPTED',
+                                                          status:
+                                                              'ACCEPTED_RISK',
                                                           severity:
                                                               scan.severity,
                                                           summary: scan.summary,
                                                           repo: scan.repo,
+                                                          repositoryId:
+                                                              scan.repositoryId,
                                                           location:
                                                               scan.location,
                                                           type: scan.type,
@@ -2653,9 +2718,9 @@ class _ScanListScreenState extends State<ScanListScreen> {
                                                           'Quedan $selectedHours h',
                                                       'duration':
                                                           '$selectedHours Horas',
-                                                      'created_at':
-                                                          DateTime.now()
-                                                              .toIso8601String(),
+                                                      'created_at': DateTime
+                                                              .now()
+                                                          .toIso8601String(),
                                                     });
                                                   } else {
                                                     setDialogState(() {
@@ -2755,8 +2820,6 @@ class _ScanListScreenState extends State<ScanListScreen> {
                                                         bottomSheetContext);
 
                                                     try {
-                                                      await SharedPreferences
-                                                          .getInstance();
                                                       final token =
                                                           await ApiClient
                                                               .readStoredToken();
@@ -2770,9 +2833,10 @@ class _ScanListScreenState extends State<ScanListScreen> {
                                                       await _apiClient.patch(
                                                           '/findings/${scan.id}',
                                                           data: {
-                                                            'status': 'BLOCKED',
-                                                            'reason':
-                                                                reasonText,
+                                                            'status':
+                                                                'IN_REVIEW',
+                                                            'note':
+                                                                'BLOQUEADO: $reasonText',
                                                           });
                                                     } catch (_) {}
 
@@ -2810,6 +2874,8 @@ class _ScanListScreenState extends State<ScanListScreen> {
                                                               scan.severity,
                                                           summary: scan.summary,
                                                           repo: scan.repo,
+                                                          repositoryId:
+                                                              scan.repositoryId,
                                                           location:
                                                               scan.location,
                                                           type: scan.type,
@@ -2831,9 +2897,9 @@ class _ScanListScreenState extends State<ScanListScreen> {
                                                           '${scan.title ?? 'Repo'} - "$reasonText"',
                                                       'time': 'Bloqueado',
                                                       'duration': 'Permanente',
-                                                      'created_at':
-                                                          DateTime.now()
-                                                              .toIso8601String(),
+                                                      'created_at': DateTime
+                                                              .now()
+                                                          .toIso8601String(),
                                                     });
                                                   } else {
                                                     setDialogState(() {
