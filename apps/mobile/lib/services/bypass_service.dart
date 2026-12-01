@@ -11,35 +11,55 @@ typedef StringMap = Map<String, String>;
 class BypassService {
   final Dio dio;
 
-  static const String baseUrl = 'https://api.sspillowy.com';
+  static const String _apiHost = 'https://api.sspillowy.com';
   static const String _cacheKey = 'cached_security_bypasses';
 
   String? lastDecisionError;
 
-  BypassService(Dio dioClient)
-      : dio = dioClient
-          ..options.baseUrl = baseUrl
-          ..options.headers = {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-          };
+  BypassService(Dio dioClient) : dio = dioClient;
+
+  String _resolveUrl(String apiV1Path) {
+    final base = dio.options.baseUrl;
+    if (base.endsWith('/api/v1')) {
+      return '$base$apiV1Path';
+    }
+    return '$_apiHost/api/v1$apiV1Path';
+  }
 
   Future<StringMap> _buildAuthHeaders({
     String? token,
     String? workspaceId,
     String? sessionId,
   }) async {
+    final prefs = await SharedPreferences.getInstance();
     final effectiveToken = token ?? await ApiClient.readStoredToken();
     final effectiveSession = sessionId ?? effectiveToken;
+    final effectiveWorkspace =
+        workspaceId ?? prefs.getString('selected_workspace_id');
 
     return {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
       if (effectiveToken != null && effectiveToken.isNotEmpty)
         'Authorization': 'Bearer $effectiveToken',
       if (effectiveSession != null && effectiveSession.isNotEmpty)
         'X-Session-Id': effectiveSession,
-      if (workspaceId != null && workspaceId.isNotEmpty)
-        'X-Workspace-Id': workspaceId,
+      if (effectiveWorkspace != null && effectiveWorkspace.isNotEmpty)
+        'X-Workspace-Id': effectiveWorkspace,
     };
+  }
+
+  List<dynamic> _extractList(dynamic data) {
+    if (data is List) return data;
+    if (data is Map) {
+      final mapData = JsonMap.from(data);
+      for (final key in ['bypasses', 'items', 'data', 'results', 'findings']) {
+        if (mapData[key] is List) {
+          return mapData[key] as List<dynamic>;
+        }
+      }
+    }
+    return [];
   }
 
   Future<List<dynamic>> getBypasses({
@@ -56,24 +76,59 @@ class BypassService {
 
     try {
       final response = await dio.get(
-        '/api/v1/security-gates/bypasses',
+        _resolveUrl('/security-gates/bypasses'),
         options: Options(headers: headers),
       );
 
-      List<dynamic> resultList = [];
+      final resultList = List<dynamic>.from(_extractList(response.data));
 
-      if (response.data is List) {
-        resultList = response.data as List<dynamic>;
-      } else if (response.data is Map) {
-        final mapData = response.data as JsonMap;
-        if (mapData['data'] is List) {
-          resultList = mapData['data'] as List<dynamic>;
-        } else if (mapData['bypasses'] is List) {
-          resultList = mapData['bypasses'] as List<dynamic>;
-        } else if (mapData['items'] is List) {
-          resultList = mapData['items'] as List<dynamic>;
+      // Sincronizar también hallazgos marcados como ACCEPTED_RISK / EXEMPTED
+      // si no figuran aún en la lista del Security Gate
+      try {
+        final findingsRes = await dio.get(
+          _resolveUrl('/findings'),
+          options: Options(headers: headers),
+        );
+        final findingsList = _extractList(findingsRes.data);
+        final existingIds = resultList
+            .whereType()
+            .map((e) => (e['finding_id'] ?? e['id'] ?? '').toString())
+            .toSet();
+
+        for (final item in findingsList) {
+          if (item is Map) {
+            final status = (item['status'] ?? '').toString().toUpperCase();
+            final fId = (item['id'] ?? '').toString();
+            if ((status == 'ACCEPTED_RISK' || status == 'EXEMPTED') &&
+                fId.isNotEmpty &&
+                !existingIds.contains(fId)) {
+              resultList.add({
+                'id': 'finding_$fId',
+                'finding_id': fId,
+                'rule': item['title'] ??
+                    item['rule_id'] ??
+                    item['cwe'] ??
+                    'Excepción de Hallazgo',
+                'title': item['title'] ?? 'Excepción aprobada',
+                'status': 'APPROVED',
+                'severity': item['severity'] ?? 'HIGH',
+                'repository_name': item['repository_name'] ??
+                    item['repo'] ??
+                    item['repository'] ??
+                    'Repositorio vinculado',
+                'reason': item['note'] ??
+                    item['summary'] ??
+                    'Excepción aprobada desde plataforma',
+                'requested_by':
+                    item['updated_by'] ?? item['user_email'] ?? 'Guardia HITL',
+                'created_at': item['updated_at'] ??
+                    item['created_at'] ??
+                    DateTime.now().toIso8601String(),
+              });
+            }
+          }
         }
-      }
+      } catch (_) {}
 
       await prefs.setString(_cacheKey, jsonEncode(resultList));
       return resultList;
@@ -141,7 +196,7 @@ class BypassService {
 
     try {
       final response = await dio.post(
-        '/api/v1/security-gates/bypasses/$id/$action',
+        _resolveUrl('/security-gates/bypasses/$id/$action'),
         data: payload,
         options: Options(headers: headers),
       );

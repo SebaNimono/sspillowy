@@ -1,11 +1,14 @@
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart';
 import '../services/api_client.dart';
+import '../services/bypass_service.dart';
 
 class IncidentRepository {
   final ApiClient _apiClient;
+  late final BypassService _bypassService;
 
-  IncidentRepository(this._apiClient);
+  IncidentRepository(this._apiClient) {
+    _bypassService = BypassService(_apiClient.dio);
+  }
 
   /// Obtiene la lista de hallazgos pendientes (Bandeja)
   Future<List<dynamic>> getPendingIncidents({
@@ -24,7 +27,13 @@ class IncidentRepository {
         queryParameters: queryParams,
       );
 
-      return response.data as List<dynamic>;
+      final data = response.data;
+      if (data is List) return data;
+      if (data is Map) {
+        final rawList = data['findings'] ?? data['data'] ?? data['items'] ?? [];
+        return rawList is List ? rawList : [];
+      }
+      return [];
     } on DioException catch (e) {
       throw Exception(
           e.response?.data['detail'] ?? 'Error al obtener hallazgos');
@@ -33,20 +42,7 @@ class IncidentRepository {
 
   /// Obtiene la lista de Bypasses y Excepciones registradas (Gobernanza)
   Future<List<dynamic>> getBypasses() async {
-    try {
-      final response = await _apiClient.dio.get('/security-gates/bypasses');
-
-      final data = response.data;
-      if (data is Map<String, dynamic>) {
-        final rawList =
-            data['exceptions'] ?? data['bypasses'] ?? data['data'] ?? [];
-        return rawList is List ? rawList : [];
-      }
-      return data is List ? data : [];
-    } on DioException catch (e) {
-      debugPrint("Error en getBypasses (Backend): ${e.message}");
-      return [];
-    }
+    return await _bypassService.getBypasses();
   }
 
   /// Solicita / Aprueba una Excepción (Bypass) con sincronización al servidor
@@ -59,9 +55,8 @@ class IncidentRepository {
       final response = await _apiClient.dio.patch(
         '/findings/$incidentId',
         data: {
-          'status': 'EXEMPTED',
-          'duration_hours': durationHours,
-          'justification': justification,
+          'status': 'ACCEPTED_RISK',
+          'note': '[$durationHours h] $justification',
         },
       );
       return response.statusCode == 200 || response.statusCode == 201;
@@ -80,8 +75,8 @@ class IncidentRepository {
       final response = await _apiClient.dio.patch(
         '/findings/$incidentId',
         data: {
-          'status': 'BLOCKED',
-          'reason': reason,
+          'status': 'IN_REVIEW',
+          'note': 'BLOQUEADO: $reason',
         },
       );
       return response.statusCode == 200 || response.statusCode == 201;

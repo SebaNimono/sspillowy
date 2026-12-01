@@ -42,10 +42,10 @@ class _SecurityGateBypassesScreenState
     if (widget.repository != null) {
       try {
         data = await widget.repository!.getBypasses();
-      } catch (_) {
-        data = await _bypassService.getBypasses();
-      }
-    } else {
+      } catch (_) {}
+    }
+
+    if (data.isEmpty) {
       data = await _bypassService.getBypasses();
     }
 
@@ -61,7 +61,11 @@ class _SecurityGateBypassesScreenState
   bool _isHitlItem(Map<String, dynamic> map) {
     final status = (map['status'] ?? '').toString().toLowerCase();
     final type = (map['type'] ?? '').toString().toLowerCase();
-    return status == 'pending' || status == 'approved' || type == 'hitl';
+    return status == 'pending' ||
+        status == 'approved' ||
+        status == 'accepted_risk' ||
+        status == 'exempted' ||
+        type == 'hitl';
   }
 
   bool _isBlockItem(Map<String, dynamic> map) {
@@ -445,7 +449,9 @@ class _SecurityGateBypassesScreenState
                                   .toLowerCase();
 
                               Color statusColor = Colors.orange;
-                              if (status == 'approved') {
+                              if (status == 'approved' ||
+                                  status == 'accepted_risk' ||
+                                  status == 'exempted') {
                                 statusColor = Colors.greenAccent;
                               }
                               if (status == 'rejected' || status == 'blocked') {
@@ -470,7 +476,9 @@ class _SecurityGateBypassesScreenState
                                 child: ListTile(
                                   onTap: () => _openDetail(item),
                                   leading: Icon(
-                                    status == 'approved'
+                                    (status == 'approved' ||
+                                            status == 'accepted_risk' ||
+                                            status == 'exempted')
                                         ? Icons.check_circle_outline
                                         : status == 'rejected'
                                             ? Icons.highlight_off
