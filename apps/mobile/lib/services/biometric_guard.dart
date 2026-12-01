@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:local_auth/local_auth.dart';
+import '../main.dart' show rootNavigatorKey;
 
 class BiometricGuard {
   static final LocalAuthentication _auth = LocalAuthentication();
@@ -17,8 +18,12 @@ class BiometricGuard {
     final pin = await _storage.read(key: _keyPin);
     final pwd = await _storage.read(key: _keyPassword);
     final bioEnabledRaw = await _storage.read(key: _keyBiometricEnabled);
-    final canCheck = await _auth.canCheckBiometrics;
-    final isSupported = await _auth.isDeviceSupported();
+    bool canCheck = false;
+    bool isSupported = false;
+    try {
+      canCheck = await _auth.canCheckBiometrics;
+      isSupported = await _auth.isDeviceSupported();
+    } catch (_) {}
 
     return {
       'alias': alias ?? '',
@@ -67,6 +72,14 @@ class BiometricGuard {
     }
   }
 
+  static BuildContext? _fallbackContext() {
+    final focusCtx = WidgetsBinding.instance.focusManager.primaryFocus?.context;
+    if (focusCtx != null && focusCtx.mounted) return focusCtx;
+    final navCtx = rootNavigatorKey.currentContext;
+    if (navCtx != null && navCtx.mounted) return navCtx;
+    return null;
+  }
+
   /// Exige firma biométrica (huella/rostro) y, si falla, está deshabilitada o no hay sensor,
   /// activa automáticamente el Plan B (PIN de 6 dígitos o contraseña de cuenta).
   static Future<bool> verifyIdentity({
@@ -79,9 +92,8 @@ class BiometricGuard {
     final bioEnabled = config['biometricEnabled'] as bool;
     final hardwareAvailable = config['hardwareAvailable'] as bool;
 
-    final effectiveReason = alias.isNotEmpty
-        ? '$reason (Credencial: $alias)'
-        : reason;
+    final effectiveReason =
+        alias.isNotEmpty ? '$reason (Credencial: $alias)' : reason;
 
     if (bioEnabled && hardwareAvailable) {
       try {
@@ -101,8 +113,13 @@ class BiometricGuard {
       }
     }
 
-    final targetContext =
-        context ?? WidgetsBinding.instance.focusManager.primaryFocus?.context;
+    final BuildContext? targetContext;
+    if (context != null && context.mounted) {
+      targetContext = context;
+    } else {
+      targetContext = _fallbackContext();
+    }
+
     if (targetContext == null || !targetContext.mounted) {
       return false;
     }
@@ -264,11 +281,13 @@ class BiometricGuard {
                       if (val == storedPin) {
                         Navigator.of(dialogCtx).pop(true);
                       } else {
-                        setState(() => errorMsg = 'PIN de 6 dígitos incorrecto.');
+                        setState(
+                            () => errorMsg = 'PIN de 6 dígitos incorrecto.');
                       }
                     }
                   },
-                  child: Text(isSetupMode ? 'Guardar y Autorizar' : 'Verificar'),
+                  child:
+                      Text(isSetupMode ? 'Guardar y Autorizar' : 'Verificar'),
                 ),
               ],
             );
@@ -307,6 +326,14 @@ class _BiometricSecuritySettingsCardState
     _load();
   }
 
+  @override
+  void dispose() {
+    _aliasController.dispose();
+    _pinController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
+
   Future<void> _load() async {
     final cfg = await BiometricGuard.getSecurityConfig();
     if (!mounted) return;
@@ -324,7 +351,8 @@ class _BiometricSecuritySettingsCardState
     if (alias.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Ingresa un seudónimo para identificar tu huella/rostro.'),
+          content:
+              Text('Ingresa un seudónimo para identificar tu huella/rostro.'),
           backgroundColor: Colors.orange,
         ),
       );
@@ -347,7 +375,8 @@ class _BiometricSecuritySettingsCardState
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Credencial biométrica "$alias" registrada correctamente.'),
+          content:
+              Text('Credencial biométrica "$alias" registrada correctamente.'),
           backgroundColor: Colors.green,
         ),
       );

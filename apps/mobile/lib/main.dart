@@ -672,9 +672,9 @@ class _LoginScreenWithTermsState extends State<LoginScreenWithTerms> {
                       ),
                     ),
                   ],
-                  const SizedBox(height: 16),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  const SizedBox(height: 14),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
                       InkWell(
                         onTap: () {
@@ -690,19 +690,22 @@ class _LoginScreenWithTermsState extends State<LoginScreenWithTerms> {
                           child: Text(
                             '¿Olvidaste tu contraseña?',
                             style: TextStyle(
-                              fontSize: 12,
+                              fontSize: 12.5,
                               color: Color(0xFF38BDF8),
                               fontWeight: FontWeight.bold,
                             ),
                           ),
                         ),
                       ),
-                      Row(
+                      const SizedBox(height: 4),
+                      Wrap(
+                        alignment: WrapAlignment.center,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           const Text(
                             '¿No tienes cuenta? ',
                             style: TextStyle(
-                                fontSize: 12, color: Color(0xFF94A3B8)),
+                                fontSize: 12.5, color: Color(0xFF94A3B8)),
                           ),
                           InkWell(
                             onTap: () =>
@@ -712,7 +715,7 @@ class _LoginScreenWithTermsState extends State<LoginScreenWithTerms> {
                               child: Text(
                                 'Regístrate en web',
                                 style: TextStyle(
-                                  fontSize: 12,
+                                  fontSize: 12.5,
                                   color: Color(0xFF38BDF8),
                                   fontWeight: FontWeight.bold,
                                 ),
@@ -723,7 +726,7 @@ class _LoginScreenWithTermsState extends State<LoginScreenWithTerms> {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 20),
                   ElevatedButton(
                     style: ElevatedButton.styleFrom(
                       backgroundColor: const Color(0xFF21262D),
@@ -1071,6 +1074,7 @@ class _MainNavigationWrapperState extends State<MainNavigationWrapper> {
     _incidentRepository = IncidentRepository(_apiClient);
     _bypassService = BypassService(_apiClient.dio);
     _loadPersistentAuditLogs();
+    _syncAuditLogsFromBackend();
     OnCallBackgroundService.ensureStarted();
     _loadNotificationsFromApiAndPrefs(triggerSystemPush: false);
 
@@ -1216,6 +1220,117 @@ class _MainNavigationWrapperState extends State<MainNavigationWrapper> {
         });
       } catch (_) {}
     }
+  }
+
+  Future<void> _syncAuditLogsFromBackend() async {
+    try {
+      final token = await ApiClient.readStoredToken();
+      if (token != null && token.isNotEmpty) {
+        _apiClient.setAuthToken(token);
+      }
+
+      final List<StringMap> serverLogs = [];
+
+      // 1. Obtener excepciones/bypasses registrados en el servidor
+      final bypasses = await _bypassService.getBypasses();
+      for (final b in bypasses) {
+        if (b is Map) {
+          final id = (b['id'] ?? '').toString();
+          if (id.isEmpty) continue;
+          final status = (b['status'] ?? 'APPROVED').toString().toUpperCase();
+          final title =
+              (b['rule'] ?? b['title'] ?? 'Excepción Security Gate').toString();
+          final repo = (b['repository_name'] ??
+                  b['repository'] ??
+                  b['repo'] ??
+                  'Repositorio')
+              .toString();
+          final reason =
+              (b['reason'] ?? b['justification'] ?? b['note'] ?? '').toString();
+          final createdAt = (b['decided_at'] ??
+                  b['updated_at'] ??
+                  b['created_at'] ??
+                  DateTime.now().toIso8601String())
+              .toString();
+
+          serverLogs.add({
+            'id': 'bp_$id',
+            'type': status == 'REJECTED' ? 'BLOCK' : 'EXEMPTION',
+            'title': status == 'REJECTED'
+                ? 'Excepción Rechazada'
+                : status == 'PENDING'
+                    ? 'Solicitud de Excepción'
+                    : 'Excepción Aprobada',
+            'subtitle':
+                '$title ($repo)${reason.isNotEmpty ? ' - "$reason"' : ''}',
+            'time': status,
+            'duration': 'Security Gate',
+            'created_at': createdAt,
+          });
+        }
+      }
+
+      // 2. Obtener hallazgos con resolución (ACCEPTED_RISK, EXEMPTED, BLOCKED, IN_REVIEW)
+      try {
+        final res = await _apiClient.get('/findings');
+        if (res.statusCode == 200 && res.data != null) {
+          final rawList = res.data is List
+              ? res.data as List
+              : (res.data is Map
+                  ? ((res.data['findings'] ??
+                      res.data['data'] ??
+                      res.data['items'] ??
+                      []) as List)
+                  : []);
+          for (final item in rawList) {
+            if (item is Map) {
+              final fId = (item['id'] ?? '').toString();
+              final st = (item['status'] ?? '').toString().toUpperCase();
+              if (fId.isEmpty) continue;
+              if (st == 'ACCEPTED_RISK' ||
+                  st == 'EXEMPTED' ||
+                  st == 'BLOCKED' ||
+                  st == 'IN_REVIEW') {
+                final isBlock = st == 'BLOCKED' || st == 'IN_REVIEW';
+                final title = (item['title'] ?? 'Hallazgo #$fId').toString();
+                final note = (item['note'] ?? item['summary'] ?? '').toString();
+                final createdAt = (item['updated_at'] ??
+                        item['created_at'] ??
+                        DateTime.now().toIso8601String())
+                    .toString();
+
+                serverLogs.add({
+                  'id': 'fd_$fId',
+                  'type': isBlock ? 'BLOCK' : 'EXEMPTION',
+                  'title': isBlock
+                      ? 'Bloqueo de Despliegue'
+                      : 'Excepción de Hallazgo',
+                  'subtitle':
+                      '$title${note.isNotEmpty ? ' - "$note"' : ''}',
+                  'time': isBlock ? 'Bloqueado' : 'Excepción',
+                  'duration': isBlock ? 'Permanente' : 'Temporizada',
+                  'created_at': createdAt,
+                });
+              }
+            }
+          }
+        }
+      } catch (_) {}
+
+      if (serverLogs.isNotEmpty && mounted) {
+        final existingIds = _globalAuditLogs.map((e) => e['id']).toSet();
+        final merged = [..._globalAuditLogs];
+        for (final entry in serverLogs) {
+          if (!existingIds.contains(entry['id'])) {
+            merged.add(entry);
+          }
+        }
+        setState(() {
+          _globalAuditLogs = merged;
+        });
+        await _savePersistentAuditLogs();
+      }
+    } catch (_) {}
   }
 
   Future<void> _savePersistentAuditLogs() async {
@@ -1485,6 +1600,7 @@ class _MainNavigationWrapperState extends State<MainNavigationWrapper> {
     setState(() {
       _currentActiveScans = scans;
     });
+    _syncAuditLogsFromBackend();
   }
 
   void _addAuditLog(StringMap log) {
@@ -1518,6 +1634,7 @@ class _MainNavigationWrapperState extends State<MainNavigationWrapper> {
       ),
       AuditHistoryScreen(
         auditLogs: _globalAuditLogs,
+        onRefresh: _syncAuditLogsFromBackend,
       ),
       ProfileScreen(
         onLogout: widget.onLogout,
@@ -1550,8 +1667,12 @@ class _MainNavigationWrapperState extends State<MainNavigationWrapper> {
         child: NavigationBar(
           selectedIndex: _currentIndex,
           backgroundColor: const Color(0xFF161B22),
-          onDestinationSelected: (index) =>
-              setState(() => _currentIndex = index),
+          onDestinationSelected: (index) {
+            setState(() => _currentIndex = index);
+            if (index == 3) {
+              _syncAuditLogsFromBackend();
+            }
+          },
           destinations: const [
             NavigationDestination(icon: Icon(Icons.security), label: 'Bandeja'),
             NavigationDestination(
@@ -1593,10 +1714,12 @@ class _PillowChatScreenState extends State<PillowChatScreen> {
   final ScrollController _scrollController = ScrollController();
   bool _isThinking = false;
   final ApiClient _apiClient = ApiClient();
+  late final BypassService _bypassService;
 
   @override
   void initState() {
     super.initState();
+    _bypassService = BypassService(_apiClient.dio);
     _loadChatHistory();
   }
 
@@ -1698,31 +1821,25 @@ class _PillowChatScreenState extends State<PillowChatScreen> {
         _apiClient.setAuthToken(token);
       }
 
-      // Cargar en memoria el estado real del Security Gate / Bypasses para consultas sobre excepciones
-      List bypassesPayload = [];
+      // Cargar detalle completo de excepciones/bypasses para que Pillow IA conozca cada una
+      final List bypassesPayload = [];
       try {
-        final bpRes = await _apiClient.get('/security-gates/bypasses');
-        if (bpRes.statusCode == 200 && bpRes.data != null) {
-          final rawBp = bpRes.data is List
-              ? bpRes.data as List
-              : (bpRes.data is Map
-                  ? ((bpRes.data['bypasses'] ??
-                      bpRes.data['items'] ??
-                      bpRes.data['data'] ??
-                      []) as List)
-                  : []);
-          bypassesPayload = rawBp
-              .whereType()
-              .map((b) => {
-                    'id': b['id'],
-                    'rule': b['rule'] ?? b['rule_name'] ?? b['title'],
-                    'status': b['status'],
-                    'repository':
-                        b['repository_name'] ?? b['repository'] ?? b['repo'],
-                    'reason': b['reason'] ?? b['justification'],
-                    'expires_at': b['expires_at'] ?? b['pending_expires_at'],
-                  })
-              .toList();
+        final rawBp = await _bypassService.getBypasses();
+        for (final b in rawBp) {
+          if (b is Map) {
+            bypassesPayload.add({
+              'id': b['id'],
+              'rule': b['rule'] ?? b['rule_name'] ?? b['title'],
+              'title': b['title'] ?? b['rule'] ?? b['rule_name'],
+              'status': b['status'],
+              'severity': b['severity'] ?? 'HIGH',
+              'repository':
+                  b['repository_name'] ?? b['repository'] ?? b['repo'],
+              'reason': b['reason'] ?? b['justification'] ?? b['note'],
+              'requested_by': b['requested_by'] ?? b['user_email'],
+              'expires_at': b['expires_at'] ?? b['pending_expires_at'],
+            });
+          }
         }
       } catch (_) {}
 
@@ -1738,6 +1855,24 @@ class _PillowChatScreenState extends State<PillowChatScreen> {
                 'type': scan.type,
               })
           .toList();
+
+      // Asegurar que cualquier hallazgo con excepción figure explícitamente en el contexto
+      for (final scan in widget.currentScans) {
+        if ((scan.status == 'ACCEPTED_RISK' || scan.status == 'EXEMPTED') &&
+            !bypassesPayload.any((bp) =>
+                (bp['id'] ?? '').toString().contains(scan.id) ||
+                (bp['title'] ?? '').toString() == scan.title)) {
+          bypassesPayload.add({
+            'id': scan.id,
+            'rule': scan.title,
+            'title': scan.title,
+            'status': 'ACTIVE_EXEMPTION',
+            'severity': scan.severity,
+            'repository': scan.repo ?? 'Repositorio vinculado',
+            'reason': scan.summary,
+          });
+        }
+      }
 
       final historyPayload = _messages
           .map((m) => {
@@ -1756,6 +1891,7 @@ class _PillowChatScreenState extends State<PillowChatScreen> {
           'app_type': 'mobile',
           'on_duty': widget.isOnDuty,
           'scope': 'mobile_app_only',
+          'active_bypasses': bypassesPayload,
         },
         'page_context': {
           'app_type': 'mobile',
@@ -1765,6 +1901,7 @@ class _PillowChatScreenState extends State<PillowChatScreen> {
           'on_duty': widget.isOnDuty,
           'findings': findingsPayload,
           'security_gate_bypasses': bypassesPayload,
+          'active_exceptions': bypassesPayload,
         },
         'history': historyPayload,
       };
@@ -2637,6 +2774,9 @@ class _ScanListScreenState extends State<ScanListScreen> {
                                                       try {
                                                         final bypassPayload =
                                                             <String, dynamic>{
+                                                          'rule': scan.title ??
+                                                              'Excepción móvil',
+                                                          'finding_id': scan.id,
                                                           'reason':
                                                               justificationText,
                                                           'expires_hours':
@@ -3178,8 +3318,13 @@ class _ScanListScreenState extends State<ScanListScreen> {
 
 class AuditHistoryScreen extends StatefulWidget {
   final List<StringMap> auditLogs;
+  final Future<void> Function()? onRefresh;
 
-  const AuditHistoryScreen({super.key, required this.auditLogs});
+  const AuditHistoryScreen({
+    super.key,
+    required this.auditLogs,
+    this.onRefresh,
+  });
 
   @override
   State<AuditHistoryScreen> createState() => _AuditHistoryScreenState();
@@ -3252,7 +3397,17 @@ class _AuditHistoryScreenState extends State<AuditHistoryScreen> {
     }
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Historial de Auditoría')),
+      appBar: AppBar(
+        title: const Text('Historial de Auditoría'),
+        actions: [
+          if (widget.onRefresh != null)
+            IconButton(
+              icon: const Icon(Icons.refresh),
+              tooltip: 'Sincronizar historial',
+              onPressed: () => widget.onRefresh!(),
+            ),
+        ],
+      ),
       body: widget.auditLogs.isEmpty
           ? const Center(
               child: Text(
